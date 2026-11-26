@@ -225,7 +225,9 @@ return {
     ---@type lean.Config
     opts = {
       infoview = {
-        show_processing = false,
+        on_processing = function(previous)
+          return previous
+        end,
         horizontal_position = 'top',
         autoopen = function()
           for _, window in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
