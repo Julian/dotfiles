@@ -2,6 +2,11 @@
   "trustedtaps": [
     "github/gh",
     "julian/lean",
-    "julian/tap"
+    "julian/tap",
+    "mas-cli/tap",
+    "universal-ctags/universal-ctags"
+  ],
+  "trustedformulae": [
+    "universal-ctags/universal-ctags/universal-ctags"
   ]
 }
