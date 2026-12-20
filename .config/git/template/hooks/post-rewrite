@@ -1,4 +1,13 @@
 #!/bin/sh
 case "$1" in
-  rebase) exec .git/hooks/post-merge ;;
+  rebase)
+    case "$PWD" in
+      /tmp/*|/private/tmp/*|/var/folders/*)
+        [ "$(git config --bool --get hooks.ctags 2>/dev/null)" = "true" ] || exit 0
+        ;;
+    esac
+    ctags_hook="${XDG_CONFIG_HOME:-$HOME/.config}/git/ctags"
+    [ -x "$ctags_hook" ] && "$ctags_hook" </dev/null >/dev/null 2>&1 &
+    ;;
 esac
+exit 0

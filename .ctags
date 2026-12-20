@@ -1,4 +1,0 @@
---python-kinds=-i
-
---exclude=*.min.js
---exclude=.tox/*

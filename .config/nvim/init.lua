@@ -56,6 +56,45 @@ vim.opt.isfname:remove('=')             -- this is probably an assignment
 
 vim.opt.tags:append('.git/tags;$HOME')  -- look upward until $HOME for tags
 
+-- In linked worktrees and submodules `.git` is a file (`gitdir: ...`), so
+-- `.git/tags` won't match. Resolve its gitdir directly and add `<gitdir>/tags`.
+local function add_worktree_tags(start_dir, opt)
+  if not start_dir or start_dir == '' then return end
+  local dotgit = vim.fs.find('.git', { path = start_dir, upward = true, stop = vim.env.HOME })[1]
+  if not dotgit then return end
+  local st = uv.fs_stat(dotgit)
+  if not st or st.type ~= 'file' then return end
+  local f = io.open(dotgit, 'r')
+  if not f then return end
+  local line = f:read('*l')
+  f:close()
+  local gitdir = line and line:match('^gitdir:%s*(.-)%s*$')
+  if not gitdir or gitdir == '' then return end
+  if not gitdir:match('^/') then
+    gitdir = vim.fs.normalize(vim.fs.joinpath(vim.fs.dirname(dotgit), gitdir))
+  end
+  local tags_file = vim.fn.escape(vim.fs.joinpath(gitdir, 'tags'), ' ,')
+  if not vim.tbl_contains(opt:get(), tags_file) then
+    opt:append(tags_file)
+  end
+end
+
+add_worktree_tags(uv.cwd(), vim.opt.tags)
+vim.api.nvim_create_autocmd('DirChanged', {
+  callback = function(ev)
+    add_worktree_tags(ev.file, vim.opt.tags)
+  end,
+})
+vim.api.nvim_create_autocmd('BufReadPost', {
+  callback = function(ev)
+    if vim.bo[ev.buf].buftype == '' and ev.file ~= '' then
+      vim.api.nvim_buf_call(ev.buf, function()
+        add_worktree_tags(vim.fs.dirname(ev.file), vim.opt_local.tags)
+      end)
+    end
+  end,
+})
+
 -- Completion --
 
 vim.opt.completeopt = { 'menu', 'menuone', 'noselect', 'fuzzy', 'longest', 'popup' }

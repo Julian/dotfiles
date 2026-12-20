@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""
+Generate or incrementally update a git repository's `.git/tags` file.
+
+Designed to be invoked asynchronously by git hooks (`post-commit`,
+`post-checkout`, `post-merge`, `post-rewrite`) or synchronously via
+`git ctags` (`--force`).
+"""
+
+from pathlib import Path
+import argparse
+import fcntl
+import hashlib
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+
+DEFAULT_MAX_FILE_BYTES = 512 * 1024  # 512 KiB
+DEFAULT_INCREMENTAL_LIMIT = 200
+MAX_COALESCE_PASSES = 5
+
+
+def git(
+    *args: str,
+    cwd: Path | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=check,
+    )
+
+
+def find_ctags() -> str | None:
+    """
+    Locate Universal or Exuberant Ctags, preferring Homebrew paths over
+    macOS's BSD `/usr/bin/ctags` shim.
+    """
+    env_dirs = os.environ.get("PATH", "").split(os.pathsep)
+    search_dirs: list[str] = []
+    for candidate_dir in ("/opt/homebrew/bin", "/usr/local/bin", *env_dirs):
+        if candidate_dir and candidate_dir not in search_dirs:
+            search_dirs.append(candidate_dir)
+
+    seen: set[str] = set()
+    for directory in search_dirs:
+        candidate = os.path.join(directory, "ctags")
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+
+        # On macOS, /usr/bin/ctags is a slow xcrun shim to BSD ctags.
+        if sys.platform == "darwin" and candidate == "/usr/bin/ctags":
+            continue
+
+        if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
+            continue
+
+        try:
+            proc = subprocess.run(
+                [candidate, "--version"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+        if proc.returncode == 0 and (
+            "Universal Ctags" in proc.stdout or "Exuberant Ctags" in proc.stdout
+        ):
+            return candidate
+
+    return None
+
+
+def git_config_bool(key: str, cwd: Path) -> bool | None:
+    proc = git("config", "--bool", "--get", key, cwd=cwd, check=False)
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip().lower()
+    if val == b"true":
+        return True
+    if val == b"false":
+        return False
+    return None
+
+
+def git_config_int(key: str, cwd: Path) -> int | None:
+    proc = git("config", "--int", "--get", key, cwd=cwd, check=False)
+    if proc.returncode != 0:
+        return None
+    try:
+        return int(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
+def is_ignored_location(toplevel: Path) -> bool:
+    """
+    Skip repos living in temporary, cache, or plugin-manager directories
+    (e.g. `pip install git+...`, `uv`, `pre-commit` cache, `lazy.nvim`).
+    """
+    home = Path.home()
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", home / ".cache"))
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", home / ".local/share"))
+
+    candidates: list[Path] = [
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/var/tmp"),
+        Path("/private/var/tmp"),
+        Path("/var/folders"),
+        Path("/private/var/folders"),
+        xdg_cache,
+        home / ".cache",
+        home / "Library/Caches",
+        xdg_data / "nvim/lazy",
+        home / ".local/share/nvim/lazy",
+        home / ".local/share/virtualenvs",
+        Path("/opt/homebrew"),
+        Path("/usr/local/Homebrew"),
+    ]
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir:
+        candidates.append(Path(tmpdir))
+
+    resolved_top = toplevel.resolve()
+    for base in candidates:
+        try:
+            resolved_base = base.resolve()
+        except OSError:
+            continue
+        if resolved_top.is_relative_to(resolved_base):
+            return True
+    return False
+
+
+def config_fingerprint(toplevel: Path, max_file_bytes: int) -> str:
+    """
+    Hash mtimes/sizes of active Universal Ctags config files and our size cap
+    so config edits automatically trigger a clean full rebuild.
+    """
+    home = Path.home()
+    xdg_config = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+    config_dirs = [
+        xdg_config / "ctags",
+        home / ".ctags.d",
+        toplevel / ".ctags.d",
+        toplevel / "ctags.d",
+    ]
+
+    digest = hashlib.sha256()
+    digest.update(f"max_bytes={max_file_bytes}\n".encode())
+    for directory in config_dirs:
+        if not directory.is_dir():
+            continue
+        try:
+            entries = sorted(directory.glob("*.ctags"))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            digest.update(
+                f"{entry}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8", "surrogateescape"),
+            )
+    return digest.hexdigest()[:16]
+
+
+def write_atomic_text(path: Path, content: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def read_stamp(stamp_path: Path) -> tuple[str | None, str | None]:
+    try:
+        parts = stamp_path.read_text(encoding="utf-8").strip().split()
+    except OSError:
+        return None, None
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    return None, None
+
+
+def run_ctags(
+    ctags_bin: str,
+    toplevel: Path,
+    tags_tmp: str,
+    files: list[bytes],
+    *,
+    append: bool = False,
+) -> bool:
+    cmd = [ctags_bin]
+    if append:
+        cmd.append("-a")
+    cmd.extend(["-L", "-", "--tag-relative=yes", f"-f{tags_tmp}"])
+    payload = b"\n".join(files) + (b"\n" if files else b"")
+    proc = subprocess.run(
+        cmd,
+        cwd=toplevel,
+        input=payload,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def incremental_update(
+    ctags_bin: str,
+    git_dir: Path,
+    toplevel: Path,
+    old_tree: str,
+    new_tree: str,
+    max_file_bytes: int,
+    incremental_limit: int,
+) -> bool:
+    """
+    Incrementally update `${git_dir}/tags` for files changed between
+    `old_tree` and `new_tree`. Returns `False` if a full rebuild is needed.
+    """
+    tags_path = git_dir / "tags"
+    if not tags_path.is_file():
+        return False
+
+    proc = git(
+        "-c",
+        "core.quotepath=false",
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "-z",
+        "--name-status",
+        old_tree,
+        new_tree,
+        cwd=toplevel,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+
+    tokens = proc.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return False
+
+    pairs = list(zip(tokens[0::2], tokens[1::2]))
+    if not pairs:
+        # Mode-only change; tags themselves are unaffected.
+        return True
+    if len(pairs) > incremental_limit:
+        return False
+
+    toplevel_b = os.fsencode(toplevel)
+    stale_paths: set[bytes] = set()
+    to_tag: list[bytes] = []
+
+    for status, rel_path in pairs:
+        stale_paths.add(rel_path)
+        if status == b"D" or b"\n" in rel_path:
+            continue
+        full_path = os.path.join(toplevel_b, rel_path)
+        try:
+            st = os.lstat(full_path)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size <= max_file_bytes:
+            to_tag.append(rel_path)
+
+    rel_prefix = os.fsencode(os.path.relpath(toplevel, git_dir))
+    stale_tag_paths = {
+        os.path.normpath(os.path.join(rel_prefix, p)) for p in stale_paths
+    }
+
+    fd, tags_tmp = tempfile.mkstemp(dir=git_dir, prefix=".ctags.", suffix=".tmp")
+    try:
+        with open(tags_path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            for line in src:
+                if line.startswith(b"!_TAG_"):
+                    dst.write(line)
+                    continue
+                parts = line.split(b"\t", 2)
+                if len(parts) >= 2 and parts[1] in stale_tag_paths:
+                    continue
+                dst.write(line)
+
+        if to_tag and not run_ctags(ctags_bin, toplevel, tags_tmp, to_tag, append=True):
+            return False
+
+        os.chmod(tags_tmp, 0o644)
+        os.replace(tags_tmp, tags_path)
+        return True
+    finally:
+        if os.path.exists(tags_tmp):
+            os.unlink(tags_tmp)
+
+
+def full_rebuild(
+    ctags_bin: str,
+    git_dir: Path,
+    toplevel: Path,
+    tree_sha: str,
+    max_file_bytes: int,
+) -> bool:
+    proc = git(
+        "-c",
+        "core.quotepath=false",
+        "ls-tree",
+        "-r",
+        "-l",
+        "-z",
+        tree_sha,
+        cwd=toplevel,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+
+    toplevel_b = os.fsencode(toplevel)
+    files: list[bytes] = []
+    for record in proc.stdout.split(b"\0"):
+        if not record:
+            continue
+        try:
+            meta, rel_path = record.split(b"\t", 1)
+            mode, obj_type, _sha, size_b = meta.split()
+        except ValueError:
+            continue
+        if obj_type != b"blob" or mode not in (b"100644", b"100755"):
+            continue
+        if b"\n" in rel_path:
+            continue
+        try:
+            size = int(size_b)
+        except ValueError:
+            continue
+        if size > max_file_bytes:
+            continue
+        full_path = os.path.join(toplevel_b, rel_path)
+        try:
+            st = os.lstat(full_path)
+        except OSError:
+            continue
+        if not (stat.S_ISREG(st.st_mode) and st.st_size <= max_file_bytes):
+            continue
+        files.append(rel_path)
+
+    tags_path = git_dir / "tags"
+    fd, tags_tmp = tempfile.mkstemp(dir=git_dir, prefix=".ctags.", suffix=".tmp")
+    os.close(fd)
+    try:
+        if not run_ctags(ctags_bin, toplevel, tags_tmp, files, append=False):
+            return False
+        os.chmod(tags_tmp, 0o644)
+        os.replace(tags_tmp, tags_path)
+        return True
+    finally:
+        if os.path.exists(tags_tmp):
+            os.unlink(tags_tmp)
+
+
+def update_once(
+    ctags_bin: str,
+    git_dir: Path,
+    toplevel: Path,
+    *,
+    force: bool,
+    max_file_bytes: int,
+    incremental_limit: int,
+) -> None:
+    tree_proc = git("rev-parse", "--verify", "-q", "HEAD^{tree}", cwd=toplevel, check=False)
+    if tree_proc.returncode != 0:
+        return
+    current_tree = tree_proc.stdout.decode("ascii").strip()
+    if not current_tree:
+        return
+
+    tags_path = git_dir / "tags"
+    stamp_path = git_dir / "tags.tree"
+    current_fp = config_fingerprint(toplevel, max_file_bytes)
+    old_tree, old_fp = read_stamp(stamp_path)
+
+    if not force and tags_path.is_file() and old_tree == current_tree and old_fp == current_fp:
+        return
+
+    updated = False
+    if (
+        not force
+        and old_tree is not None
+        and old_fp == current_fp
+        and tags_path.is_file()
+    ):
+        updated = incremental_update(
+            ctags_bin,
+            git_dir,
+            toplevel,
+            old_tree,
+            current_tree,
+            max_file_bytes,
+            incremental_limit,
+        )
+
+    if not updated:
+        updated = full_rebuild(
+            ctags_bin,
+            git_dir,
+            toplevel,
+            current_tree,
+            max_file_bytes,
+        )
+
+    if updated:
+        write_atomic_text(stamp_path, f"{current_tree} {current_fp}\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Update git repo ctags.")
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help="Force a synchronous full rebuild, bypassing caches and opt-outs.",
+    )
+    parser.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=None,
+        help=f"Skip files larger than this size (default: {DEFAULT_MAX_FILE_BYTES}).",
+    )
+    parser.add_argument(
+        "--incremental-limit",
+        type=int,
+        default=DEFAULT_INCREMENTAL_LIMIT,
+        help=f"Fall back to full rebuild above this many changed files (default: {DEFAULT_INCREMENTAL_LIMIT}).",
+    )
+    args = parser.parse_args(argv)
+
+    rev = git(
+        "rev-parse",
+        "--git-dir",
+        "--show-toplevel",
+        "--is-bare-repository",
+        check=False,
+    )
+    if rev.returncode != 0:
+        return 0
+    lines = rev.stdout.decode("utf-8", "surrogateescape").splitlines()
+    if len(lines) < 3 or lines[2] == "true":
+        return 0
+
+    git_dir = Path(lines[0]).resolve()
+    toplevel = Path(lines[1]).resolve()
+
+    if not args.force:
+        enabled = git_config_bool("hooks.ctags", toplevel)
+        if enabled is False:
+            return 0
+        if enabled is None and is_ignored_location(toplevel):
+            return 0
+
+    ctags_bin = find_ctags()
+    if ctags_bin is None:
+        return 0
+
+    max_file_bytes = (
+        args.max_file_bytes
+        if args.max_file_bytes is not None
+        else (git_config_int("hooks.ctagsMaxFileBytes", toplevel) or DEFAULT_MAX_FILE_BYTES)
+    )
+
+    if not args.force:
+        try:
+            os.nice(15)
+        except OSError:
+            pass
+
+    lock_path = git_dir / "tags.lock"
+    dirty_path = git_dir / "tags.dirty"
+
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return 0
+
+    try:
+        if args.force:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        else:
+            try:
+                dirty_path.touch()
+            except OSError:
+                pass
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0
+
+        force_pass = args.force
+        for _ in range(MAX_COALESCE_PASSES):
+            dirty_path.unlink(missing_ok=True)
+            update_once(
+                ctags_bin,
+                git_dir,
+                toplevel,
+                force=force_pass,
+                max_file_bytes=max_file_bytes,
+                incremental_limit=args.incremental_limit,
+            )
+            force_pass = False
+
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            if not dirty_path.exists():
+                break
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                break
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,2 +1,28 @@
 #!/bin/sh
-.git/hooks/ctags >/dev/null || true
+# Skip file checkouts ($3 = 0) and no-op checkouts ($1 = $2).
+[ "$3" = "0" ] && exit 0
+[ "$1" = "$2" ] && exit 0
+
+case "$PWD" in
+  /tmp/*|/private/tmp/*|/var/folders/*)
+    [ "$(git config --bool --get hooks.ctags 2>/dev/null)" = "true" ] || exit 0
+    ;;
+esac
+
+if [ -n "${GIT_DIR:-}" ]; then
+  git_dir="$GIT_DIR"
+elif [ -d .git ]; then
+  git_dir=.git
+else
+  git_dir="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
+fi
+
+if [ -d "$git_dir/rebase-merge" ] \
+  || [ -d "$git_dir/rebase-apply" ] \
+  || [ -f "$git_dir/BISECT_LOG" ]; then
+  exit 0
+fi
+
+ctags_hook="${XDG_CONFIG_HOME:-$HOME/.config}/git/ctags"
+[ -x "$ctags_hook" ] && "$ctags_hook" </dev/null >/dev/null 2>&1 &
+exit 0
