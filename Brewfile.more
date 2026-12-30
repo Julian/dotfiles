@@ -1,6 +1,7 @@
 brew "elan-init"
 brew "enchant"
 brew "llama.cpp"
+brew "rsync"
 brew "tree-sitter"
 brew "tree-sitter-cli"
 brew "vfkit"
